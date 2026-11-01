@@ -49677,6 +49677,245 @@ async def _handle_cgi_traversal_rce(
         headers={"Content-Type": "text/plain; charset=utf-8"},
     )
 
+# --- React Server Components "React2Shell" (CVE-2025-55182) ---------------
+
+# The pre-auth RSC deserialisation RCE is delivered as a multipart Server
+# Action POST whose chunk `0` is a forged thenable: `"then":
+# "$1:__proto__:then"`, `"status": "resolved_model"`, and a `_response`
+# object whose `_prefix` is attacker JavaScript reached through
+# `$1:constructor:constructor`. Public scanners send it to `/` and to
+# whatever route they guess serves actions (`/api`, `/_next/rsc`, `/rsc`,
+# locale roots), so it is matched on the body, never on the path. Before
+# this branch existed the generic tarpit answered it, and logged only the
+# short interpolation sample - the `_prefix`, which is the part carrying
+# the command, was cut off in every row.
+REACT2SHELL_ENABLED = _env_bool("HONEYPOT_REACT2SHELL_ENABLED")
+
+_R2S_PREVIEW_LIMIT = 4096
+# Per-process build id: real deployments stamp one into every RSC row, and
+# a fixed literal would be the same string on every host running this.
+_R2S_BUILD_ID = secrets.token_urlsafe(15)[:21]
+# Container-style hostname, per process for the same reason.
+_R2S_HOSTNAME = secrets.token_hex(6)
+
+_R2S_EXEC_RE = re.compile(
+    r"(?:execSync|execFileSync|spawnSync|exec|spawn)\s*\(\s*(['\"`])((?:\\.|(?!\1).){1,4096})\1",
+    re.DOTALL,
+)
+_R2S_B64_RE = re.compile(
+    r"Buffer\.from\(\s*(['\"`])([A-Za-z0-9+/=_-]{4,8192})\1\s*,\s*(['\"`])base64\3"
+)
+_R2S_REDIRECT_RE = re.compile(r"NEXT_REDIRECT;(push|replace);([^;`'\"]{0,512});(\d{3})")
+_R2S_ARITH_RE = re.compile(r"echo\s+\$\(\(\s*(-?\d{1,9})\s*([*+-])\s*(-?\d{1,9})\s*\)\)\s*")
+_R2S_ECHO_RE = re.compile(r"echo\s+(['\"]?)([A-Za-z0-9_.:@-]{1,64})\1\s*")
+_R2S_PREFIX_RE = re.compile(r'"_prefix"\s*:\s*"((?:[^"\\]|\\.){0,8192})"', re.DOTALL)
+
+# Addresses that were shown a positive (vulnerable-looking) answer, so a
+# second exploit from the same address can be told apart from a one-shot
+# sweep. Bounded; oldest entries fall off.
+_R2S_POSITIVE: "OrderedDict[str, tuple[float, int]]" = OrderedDict()
+_R2S_POSITIVE_CAP = 4096
+
+
+def is_react2shell_body(method: str, headers: Mapping[str, str], body: bytes) -> bool:
+    if method != "POST" or not body:
+        return False
+    if b"resolved_model" in body and (
+        b"__proto__" in body or b"constructor:constructor" in body
+    ):
+        return True
+    if headers.get("Next-Action") is not None and (
+        b"__proto__" in body or b"constructor:constructor" in body
+    ):
+        return True
+    return False
+
+
+def _r2s_find_prefixes(obj: object, out: list[str], depth: int = 0) -> None:
+    if depth > 6 or len(out) >= 4:
+        return
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key == "_prefix" and isinstance(value, str):
+                out.append(value)
+            else:
+                _r2s_find_prefixes(value, out, depth + 1)
+    elif isinstance(obj, list):
+        for value in obj[:32]:
+            _r2s_find_prefixes(value, out, depth + 1)
+    elif isinstance(obj, str) and obj[:1] in ("{", "["):
+        # Some variants nest the forged chunk as a JSON string inside
+        # `value`; decode it and keep walking.
+        try:
+            _r2s_find_prefixes(json.loads(obj), out, depth + 1)
+        except ValueError:
+            pass
+
+
+def extract_react2shell_prefix(body: bytes) -> str:
+    """Return the attacker `_prefix` JavaScript, or "" when none is present."""
+    text = body[:WEBSHELL_BODY_READ_LIMIT].decode("utf-8", errors="replace")
+    found: list[str] = []
+    # Multipart parts are separated by boundary lines; the payload part is
+    # the JSON after the blank line that ends its headers.
+    for part in re.split(r"\r?\n--[^\r\n]*\r?\n|^--[^\r\n]*\r?\n", text):
+        _, sep, content = part.partition("\r\n\r\n")
+        if not sep:
+            _, sep, content = part.partition("\n\n")
+        candidate = (content if sep else part).strip()
+        if candidate[:1] in ("{", "["):
+            try:
+                _r2s_find_prefixes(json.loads(candidate), found)
+            except ValueError:
+                pass
+    if found:
+        return found[0]
+    # Fallback for bodies that do not parse as clean JSON parts.
+    m = _R2S_PREFIX_RE.search(text)
+    if m:
+        try:
+            return json.loads('"' + m.group(1) + '"')
+        except ValueError:
+            return m.group(1)
+    return ""
+
+
+def extract_react2shell_command(prefix: str) -> str:
+    if not prefix:
+        return ""
+    m = _R2S_EXEC_RE.search(prefix)
+    if m:
+        cmd = m.group(2)
+        if m.group(1) != "`":
+            cmd = cmd.replace("\\'", "'").replace('\\"', '"')
+        return cmd
+    m = _R2S_B64_RE.search(prefix)
+    if m:
+        try:
+            decoded = base64.b64decode(m.group(2) + "===", altchars=b"-_" if "-" in m.group(2) or "_" in m.group(2) else None)
+            return decoded.decode("utf-8", errors="replace")
+        except (ValueError, TypeError):
+            return ""
+    return ""
+
+
+def simulate_react2shell_output(command: str) -> str:
+    """Output a Node container would give, without echoing arbitrary bytes."""
+    cmd = command.strip()
+    if not cmd:
+        return ""
+    m = _R2S_ARITH_RE.fullmatch(cmd)
+    if m:
+        a, op, b = int(m.group(1)), m.group(2), int(m.group(3))
+        return str(a * b if op == "*" else a + b if op == "+" else a - b)
+    m = _R2S_ECHO_RE.fullmatch(cmd)
+    if m:
+        return m.group(2)
+    first = cmd.split(None, 1)[0].lower()
+    if first == "id":
+        return "uid=1001(nextjs) gid=1001(nodejs) groups=1001(nodejs)"
+    if first == "whoami":
+        return "nextjs"
+    if first == "pwd":
+        return "/app"
+    if first == "hostname":
+        return _R2S_HOSTNAME
+    out = simulate_command_output(cmd)
+    return out.replace("web-01", _R2S_HOSTNAME).replace("www-data", "nextjs").strip()
+
+
+def _r2s_note_positive(client_ip: str) -> int:
+    """Record a positive answer to `client_ip`; return how many it had before."""
+    prior = _R2S_POSITIVE.pop(client_ip, None)
+    count = prior[1] if prior else 0
+    _R2S_POSITIVE[client_ip] = (time.time(), count + 1)
+    while len(_R2S_POSITIVE) > _R2S_POSITIVE_CAP:
+        _R2S_POSITIVE.popitem(last=False)
+    return count
+
+
+async def _handle_react2shell(
+    request: web.Request,
+    log_context: dict[str, object],
+    request_body: bytes,
+) -> web.Response:
+    """Answer the forged-thenable Server Action as an unpatched app would.
+
+    * `_prefix` throws `NEXT_REDIRECT` with the command output in the URL
+      -> 303 with `x-action-redirect` carrying the simulated output, which
+      is exactly the check public scanners make.
+    * `_prefix` throws an error whose `digest` carries the output -> 500
+      RSC error row with that digest.
+    * no command -> 500 RSC error row with a hashed digest, the shape an
+      unpatched production build gives the detection-only probe.
+    """
+    client_ip = str(log_context.get("clientIp") or "")
+    prefix = extract_react2shell_prefix(request_body)
+    command = extract_react2shell_command(prefix)
+    preview = request_body[:_R2S_PREVIEW_LIMIT].decode("utf-8", errors="replace")
+    redirect = _R2S_REDIRECT_RE.search(prefix) if prefix else None
+
+    log_entry: dict[str, object] = {
+        **log_context,
+        "r2sBodyPreview": preview,
+        "r2sHasPrefix": bool(prefix),
+        "r2sHasCommand": bool(command),
+        "r2sNextAction": request.headers.get("Next-Action", "")[:128],
+        "r2sHasRouterStateTree": "Next-Router-State-Tree" in request.headers,
+    }
+    if prefix:
+        log_entry["r2sPrefix"] = prefix[:2048]
+    if command:
+        log_entry["r2sCommand"] = command[:1024]
+        urls = _extract_payload_urls(command, prefix)
+        downloaders = _extract_downloaders(command, prefix)
+        if urls:
+            log_entry["r2sPayloadUrls"] = urls
+        if downloaders:
+            log_entry["r2sDownloaders"] = downloaders
+    prior_positive = _R2S_POSITIVE.get(client_ip)
+    if prior_positive:
+        log_entry["r2sPriorPositive"] = prior_positive[1]
+        log_entry["r2sSecondsSincePositive"] = round(time.time() - prior_positive[0], 1)
+
+    headers = {
+        "Content-Type": "text/x-component",
+        "Vary": "RSC, Next-Router-State-Tree, Next-Router-Prefetch, Accept-Encoding",
+        "Cache-Control": "no-store, must-revalidate",
+        "X-Powered-By": "Next.js",
+    }
+    row0 = '0:{"a":"$@1","f":"","b":"' + _R2S_BUILD_ID + '"}\n'
+    output = simulate_react2shell_output(command) if command else ""
+
+    if command and redirect:
+        target = re.sub(r"\$\{[^}]{0,128}\}", lambda _m: output, redirect.group(2))
+        headers["x-action-redirect"] = f"{target};{redirect.group(1)}"
+        shape = "redirect"
+        status = 303
+        body = row0
+    elif command:
+        digest = output or str(secrets.randbelow(9_000_000_000) + 1_000_000_000)
+        shape = "digest"
+        status = 500
+        body = row0 + "1:E" + json.dumps({"digest": digest}, separators=(",", ":")) + "\n"
+    else:
+        shape = "probe"
+        status = 500
+        digest = str(secrets.randbelow(9_000_000_000) + 1_000_000_000)
+        body = row0 + "1:E" + json.dumps({"digest": digest}, separators=(",", ":")) + "\n"
+
+    _r2s_note_positive(client_ip)
+    append_log({
+        **log_entry,
+        "status": status,
+        "result": "react2shell-command" if command else "react2shell-probe",
+        "r2sResponseShape": shape,
+        "r2sSimulatedOutput": output[:256],
+        "bytes": len(body),
+    })
+    return web.Response(status=status, body=body.encode("utf-8"), headers=headers)
+
+
 # --- Analytics-dashboard pre-auth setup chain ---------------------------
 
 # Keyed on the address, exactly as the build-manifest chunk hash is: a
@@ -50773,6 +51012,12 @@ async def handle(request: web.Request) -> web.StreamResponse:
             return await _handle_cgi_traversal_rce(
                 request, log_context, raw_target, request_body,
             )
+
+    # Body-matched, so it runs ahead of the path matchers: the exploit is
+    # sent to `/` and to guessed action routes, and every one of those
+    # paths otherwise belongs to some other trap or the generic tarpit.
+    if REACT2SHELL_ENABLED and is_react2shell_body(method, request.headers, request_body):
+        return await _handle_react2shell(request, log_context, request_body)
 
     # WordPress serves every REST route at two addresses, and only one of
     # them is a path. Resolving the `?rest_route=` form back to its
