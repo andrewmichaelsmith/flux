@@ -626,6 +626,12 @@ Flux listens on `127.0.0.1:18081` (aiohttp). To change, edit
 `flux/server.py`:`main()` — there's no env var because this is always a
 local backend behind a reverse proxy in our use.
 
+## Trap-family allow-list
+
+| Var | Default | Notes |
+| --- | --- | --- |
+| `FLUX_TRAP_FAMILIES` | *(empty: every family)* | Comma-separated families to serve, for example `wp_login,wp_xmlrpc`. A request whose path no listed family claims is answered exactly as an unrecognised path (404 `not found`, logged with `result: "not-handled"` and `trapFamilyFiltered: true`) before any trap sees it. A family is named after its `is_<family>_path(path)` predicate in `flux/server.py`; an unknown name stops start-up with the list of known ones. A listed family still obeys its own `*_ENABLED` switch, path list and `TRACEBIT_API_KEY` requirement. The pre-dispatch observers (canary echo, interpolation and soft-404 probes) still run on every request. |
+
 ## Concurrency model
 
 Single-process aiohttp event loop. Slow-drip traps (tarpit + fake-git)

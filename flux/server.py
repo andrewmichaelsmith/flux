@@ -9,6 +9,7 @@ import gzip
 import hashlib
 import hmac
 import html
+import inspect
 import io
 import ipaddress
 import json
@@ -50861,6 +50862,65 @@ _ALLOW_HEADERS = {
 }
 
 
+# --- Trap-family allow-list ---------------------------------------------
+# Every trap family is on by default, and a host answering a hundred
+# unrelated products at once is easy to tell from any one of them.
+# `FLUX_TRAP_FAMILIES` (comma-separated) narrows the surface to the named
+# families: a request whose path no listed family claims is answered
+# exactly as an unrecognised path (404, `result: "not-handled"`) before any
+# trap sees it. A family is any module-level `is_<family>_path(path)`
+# predicate, so the names are the ones those functions carry
+# (`wp_login`, `docker_registry`, ...). A path a listed family claims goes
+# through the normal dispatch chain unchanged. Unset keeps every family.
+TRAP_FAMILIES = tuple(
+    name
+    for name in (v.strip().lower() for v in (os.environ.get("FLUX_TRAP_FAMILIES") or "").split(","))
+    if name
+)
+
+
+def trap_family_predicates() -> dict:
+    """Every selectable family, by name, mapped to its path predicate."""
+    found = {}
+    for attr, fn in globals().items():
+        if not (attr.startswith("is_") and attr.endswith("_path") and callable(fn)):
+            continue
+        try:
+            params = list(inspect.signature(fn).parameters.values())
+        except (TypeError, ValueError):
+            continue
+        if len(params) == 1 and params[0].kind in (
+            inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            found[attr[len("is_"):-len("_path")]] = fn
+    return found
+
+
+def _selected_trap_predicates() -> tuple:
+    if not TRAP_FAMILIES:
+        return ()
+    known = trap_family_predicates()
+    unknown = sorted(set(TRAP_FAMILIES) - set(known))
+    if unknown:
+        raise ValueError(
+            "FLUX_TRAP_FAMILIES names unknown families: "
+            + ", ".join(unknown)
+            + ". Known: "
+            + ", ".join(sorted(known))
+        )
+    return tuple(known[name] for name in TRAP_FAMILIES)
+
+
+_TRAP_FAMILY_GATE: tuple = ()
+
+
+def trap_family_allows(path: str) -> bool:
+    """True when no allow-list is set, or a listed family claims `path`."""
+    if not TRAP_FAMILIES:
+        return True
+    return any(pred(path) for pred in _TRAP_FAMILY_GATE)
+
+
 async def handle(request: web.Request) -> web.StreamResponse:
     method = request.method
     request_id = str(uuid.uuid4())
@@ -51002,6 +51062,16 @@ async def handle(request: web.Request) -> web.StreamResponse:
     host = str(log_context["host"])
     user_agent = str(log_context["userAgent"])
     proto = str(log_context["protocol"])
+
+    # Ahead of every matcher, so a family left off the allow-list cannot
+    # answer through any branch below; the response is byte-for-byte the
+    # unrecognised-path one at the end of this function.
+    if not trap_family_allows(path):
+        append_log({**log_context, "status": 404, "result": "not-handled", "trapFamilyFiltered": True})
+        return web.Response(
+            status=404, body=b"not found\n",
+            headers={"Content-Type": "text/plain; charset=utf-8"},
+        )
 
     # Runs ahead of every path-based matcher because it is the only branch
     # that needs the request target *before* normalisation collapsed the
@@ -51767,6 +51837,8 @@ async def _close_http_session(app: web.Application) -> None:
 
 
 def create_app() -> web.Application:
+    global _TRAP_FAMILY_GATE
+    _TRAP_FAMILY_GATE = _selected_trap_predicates()
     app = web.Application()
     app.router.add_route("*", "/{tail:.*}", handle)
     app.on_cleanup.append(_close_http_session)
@@ -51903,12 +51975,20 @@ def main() -> int:
         active.append("telescope")
     if RAY_JOBS_ENABLED:
         active.append("ray-jobs")
+    try:
+        app = create_app()
+    except ValueError as exc:
+        print(f"flux: {exc}", file=sys.stderr)
+        return 2
+    if TRAP_FAMILIES:
+        # Every other trap answers as an unrecognised path, whatever its
+        # own switch says.
+        active = [f"only {', '.join(TRAP_FAMILIES)} (FLUX_TRAP_FAMILIES)"]
     print(
         f"flux: listening on 127.0.0.1:18081 (aiohttp), active traps: {', '.join(active) or 'none'}",
         file=sys.stderr,
     )
 
-    app = create_app()
     web.run_app(app, host="127.0.0.1", port=18081, print=None, access_log=None)
     return 0
 
